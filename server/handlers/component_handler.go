@@ -743,7 +743,13 @@ func (h *Handler) GetAllMeshmodelComponents(rw http.ResponseWriter, r *http.Requ
 		filter.Greedy = true
 		filter.DisplayName = search
 	}
-	entities, count, _, _ := h.registryManager.GetEntities(filter)
+	entities, count, _, err := h.registryManager.GetEntities(filter)
+	if err != nil {
+		wrappedErr := ErrGetMeshModels(err)
+		h.log.Error(wrappedErr)
+		writeMeshkitError(rw, wrappedErr, http.StatusInternalServerError)
+		return
+	}
 	comps := processComponentDefinitions(entities)
 
 	var pgSize int64
@@ -918,7 +924,7 @@ func (h *Handler) UpdateEntityStatus(rw http.ResponseWriter, r *http.Request, _ 
 // processComponentDefinitions processes a list of entities and extracts component definitions,
 // it also sets the ModelReference field for each component definition.
 func processComponentDefinitions(entities []entity.Entity) []component.ComponentDefinition {
-	var comps []component.ComponentDefinition
+	comps := make([]component.ComponentDefinition, 0, len(entities))
 	for _, r := range entities {
 		comp, ok := r.(*component.ComponentDefinition)
 		if ok {
@@ -932,6 +938,12 @@ func processComponentDefinitions(entities []entity.Entity) []component.Component
 	}
 	return comps
 }
+
+// setRegistryLogger opens meshkit's registry log files. It is a variable so
+// tests can make it fail without touching the real home directory. It is
+// package-level state: a test that replaces it must not call t.Parallel and
+// must restore the original with t.Cleanup.
+var setRegistryLogger = meshkitRegistryUtils.SetLogger
 
 // request content byte in form value and header of the type in form
 
@@ -972,10 +984,11 @@ func (h *Handler) RegisterMeshmodels(rw http.ResponseWriter, r *http.Request, _ 
 	var dir registration.Dir
 	switch importRequest.UploadType {
 	case "csv":
-		err := meshkitRegistryUtils.SetLogger(false)
+		err := setRegistryLogger(false)
 		if err != nil {
 			h.handleError(rw, err, "Error setting logger")
 			h.sendErrorEvent(userID, provider, "Error setting logger", err, token)
+			return
 		}
 		fetchBase64DataFromDataURL := func(dataURL string) ([]byte, error) {
 			if strings.HasPrefix(dataURL, "data:text/csv;base64,") {
@@ -1302,24 +1315,34 @@ const (
 	ociRepositoryNameMaxLength = 255
 )
 
-// ociRepositoryName maps a model name to a valid OCI repository name. The
-// mapping is lossy: distinct names can sanitize to the same repository name
-// (for example "foo bar" and "foo-bar"), so callers pushing to a shared
-// registry should be aware of possible collisions.
+// ociRepositoryName maps a model name to a valid OCI repository name, with
+// "model" as the fallback; see ociRepositoryNameOr.
 func ociRepositoryName(modelName string) string {
-	if len(modelName) >= ociRepositoryNameMinLength && len(modelName) <= ociRepositoryNameMaxLength &&
-		ociRepositoryNamePattern.MatchString(modelName) {
-		return modelName
+	return ociRepositoryNameOr(modelName, "model")
+}
+
+// ociRepositoryNameOr maps name to a valid OCI repository name. A valid name
+// is returned unchanged. Any other name is lowercased, and each run of
+// characters other than a-z and 0-9, including "." and "_", becomes "-" (so
+// "Istio.Base" becomes "istio-base"). fallback, itself a
+// valid repository name, replaces a name with nothing left and is appended to
+// one that is too short. The mapping is lossy: distinct names can sanitize to
+// the same repository name (for example "foo bar" and "foo-bar"), so callers
+// pushing to a shared registry should be aware of possible collisions.
+func ociRepositoryNameOr(name, fallback string) string {
+	if len(name) >= ociRepositoryNameMinLength && len(name) <= ociRepositoryNameMaxLength &&
+		ociRepositoryNamePattern.MatchString(name) {
+		return name
 	}
-	sanitized := strings.Trim(ociRepositoryNameInvalid.ReplaceAllString(strings.ToLower(modelName), "-"), "-")
+	sanitized := strings.Trim(ociRepositoryNameInvalid.ReplaceAllString(strings.ToLower(name), "-"), "-")
 	if len(sanitized) > ociRepositoryNameMaxLength {
 		sanitized = strings.TrimRight(sanitized[:ociRepositoryNameMaxLength], "-")
 	}
 	switch {
 	case sanitized == "":
-		return "model"
+		return fallback
 	case len(sanitized) < ociRepositoryNameMinLength:
-		return sanitized + "-model"
+		return sanitized + "-" + fallback
 	}
 	return sanitized
 }

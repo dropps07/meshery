@@ -86,11 +86,15 @@ func TestWriteTokenFileRejectsOpenReader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reader.Close()
 	if err := WriteTokenFile(path, []byte("new token")); err == nil {
-		reader.Close()
 		t.Fatal("expected an open reader to block the token update")
 	}
-	reader.Close()
+	runtime.KeepAlive(reader)
+	oldData, err := io.ReadAll(reader)
+	if err != nil || string(oldData) != "old token" {
+		t.Fatalf("open reader data changed: %q, %v", oldData, err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != "old token" {
 		t.Fatalf("old token was changed: %q, %v", data, err)
@@ -857,5 +861,241 @@ func TestVerifyDestinationTokenFile_DetectsContentMismatch(t *testing.T) {
 
 	if err := verifyDestinationTokenFile(file, info, []byte("forged token")); err == nil {
 		t.Fatal("expected verification to fail on content mismatch")
+	}
+}
+
+// readDACL returns whether the file's DACL is protected from inheritance and
+// the SIDs of the entries in it.
+func readDACL(t *testing.T, path string) (protected bool, sids []*windows.SID) {
+	t.Helper()
+
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("Control: %v", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatalf("DACL: %v", err)
+	}
+	if dacl == nil {
+		t.Fatal("file has a NULL DACL")
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			t.Fatalf("GetAce(%d): %v", i, err)
+		}
+		sids = append(sids, (*windows.SID)(unsafe.Pointer(&ace.SidStart)))
+	}
+	return control&windows.SE_DACL_PROTECTED != 0, sids
+}
+
+func mustCurrentUserSID(t *testing.T) *windows.SID {
+	t.Helper()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetCurrentProcessToken().GetTokenUser: %v", err)
+	}
+	return user.User.Sid
+}
+
+func everyoneSID(t *testing.T) *windows.SID {
+	t.Helper()
+	sid, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		t.Fatalf("CreateWellKnownSid: %v", err)
+	}
+	sidPtr := (*windows.SID)(unsafe.Pointer(sid))
+	return sidPtr
+}
+
+// grantEveryoneRead replaces the file's DACL with an unprotected one that
+// gives the current user full access and Everyone read access, which is what a
+// token file in a shared directory can look like.
+func grantEveryoneRead(t *testing.T, path string) {
+	t.Helper()
+
+	ownerSID := mustCurrentUserSID(t)
+	everyone := everyoneSID(t)
+
+	var pinner runtime.Pinner
+	pinner.Pin(ownerSID)
+	pinner.Pin(everyone)
+	defer pinner.Unpin()
+
+	entry := func(sid *windows.SID, access windows.ACCESS_MASK) windows.EXPLICIT_ACCESS {
+		return windows.EXPLICIT_ACCESS{
+			AccessPermissions: access,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_UNKNOWN,
+				TrusteeValue: windows.TrusteeValueFromSID(sid),
+			},
+		}
+	}
+	const standardTokenAccess = windows.STANDARD_RIGHTS_ALL | windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{
+		entry(ownerSID, standardTokenAccess),
+		entry(everyone, windows.GENERIC_READ),
+	}, nil)
+	if err != nil {
+		t.Fatalf("ACLFromEntries: %v", err)
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, acl, nil); err != nil {
+		t.Fatalf("SetNamedSecurityInfo: %v", err)
+	}
+}
+
+func assertOnlyCurrentUser(t *testing.T, path string) {
+	t.Helper()
+
+	protected, sids := readDACL(t, path)
+	if !protected {
+		t.Error("token file DACL is not protected from inheritance")
+	}
+	if len(sids) != 1 {
+		t.Fatalf("token file DACL has %d entries, want 1", len(sids))
+	}
+	if !windows.EqualSid(sids[0], mustCurrentUserSID(t)) {
+		t.Errorf("token file DACL grants %s, want only the current user %s", sids[0], mustCurrentUserSID(t))
+	}
+}
+
+func TestWriteTokenFileRestrictsNewFileToCurrentUser(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+
+	if err := WriteTokenFile(path, []byte(`{"token":"t"}`)); err != nil {
+		t.Fatalf("WriteTokenFile: %v", err)
+	}
+
+	assertOnlyCurrentUser(t, path)
+	if got, err := os.ReadFile(path); err != nil || string(got) != `{"token":"t"}` {
+		t.Fatalf("token file content = %q, err = %v", got, err)
+	}
+}
+
+// The case from the issue: a token file that already grants other users access
+// must lose that access when it is rewritten.
+func TestWriteTokenFileRemovesExistingBroadAccess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	grantEveryoneRead(t, path)
+
+	// Guard the test: verify that the insecure file fails verifyTokenFileACL before WriteTokenFile.
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyTokenFileACL(f, mustCurrentUserSID(t)); err == nil {
+		f.Close()
+		t.Fatal("setup failed: file is already owner-only before WriteTokenFile")
+	}
+	f.Close()
+
+	if err := WriteTokenFile(path, []byte(`{"token":"new"}`)); err != nil {
+		t.Fatalf("WriteTokenFile: %v", err)
+	}
+
+	assertOnlyCurrentUser(t, path)
+	if got, err := os.ReadFile(path); err != nil || string(got) != `{"token":"new"}` {
+		t.Fatalf("token file content = %q, err = %v", got, err)
+	}
+}
+
+func TestWriteTokenFileRewriteKeepsRestriction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+
+	for i := 0; i < 2; i++ {
+		if err := WriteTokenFile(path, []byte(`{"token":"t"}`)); err != nil {
+			t.Fatalf("WriteTokenFile #%d: %v", i+1, err)
+		}
+		assertOnlyCurrentUser(t, path)
+	}
+}
+
+// A rewrite left the longer old token in place because the rename read memory
+// past the end of the destination name and moved the new file to
+// "auth.json<stray characters>". Filling the memory after the buffer with
+// non-NUL characters makes that overread land in the new name every time, so
+// the rename must still produce exactly the destination name.
+func TestWriteTokenFileRenameStopsAtDestinationName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class uint32
+		flags uint32
+	}{
+		{"FileRenameInfo", windows.FileRenameInfo, fileRenameStandardReplaceIfExists},
+		{"FileRenameInfoEx", windows.FileRenameInfoEx, fileRenameExFlags},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := filepath.Join(dir, "source")
+			destination := filepath.Join(dir, "auth.json")
+			if err := os.WriteFile(destination, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sourceName, err := windows.UTF16PtrFromString(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle, err := windows.CreateFile(sourceName, windows.GENERIC_WRITE|windows.DELETE, 0, nil,
+				windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := os.NewFile(uintptr(handle), source)
+			defer file.Close()
+			if _, err := file.Write([]byte("new")); err != nil {
+				t.Fatal(err)
+			}
+
+			longPath, err := tokenFileLongPath(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			name, err := windows.UTF16FromString(longPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buffer := newFileRenameInfo(tc.flags, name[:len(name)-1])
+			padded := make([]byte, len(buffer)+64)
+			copy(padded, buffer)
+			for i := len(buffer); i < len(padded); i += 2 {
+				padded[i] = 'X'
+			}
+			// Pass len(buffer), not len(padded): the X padding stands in for
+			// whatever memory follows the real rename buffer.
+			if err := windows.SetFileInformationByHandle(handle, tc.class, &padded[0], uint32(len(buffer))); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, entry := range entries {
+				names = append(names, entry.Name())
+			}
+			if len(names) != 1 || names[0] != "auth.json" {
+				t.Fatalf("directory holds %q, want only %q", names, "auth.json")
+			}
+			if got, err := os.ReadFile(destination); err != nil || string(got) != "new" {
+				t.Fatalf("destination content = %q, err = %v, want %q", got, err, "new")
+			}
+		})
 	}
 }
